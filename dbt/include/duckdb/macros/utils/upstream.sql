@@ -21,7 +21,12 @@
         {%- set plan = build_external_plan(location, upstream.config) -%}
         {%- set format = plan.format -%}
         {%- set partition_types = {} -%}
-        {%- if plan.options.get('partition_by') -%}
+        {%- set csv_types = none -%}
+        {#- The external materialization does not type the CSV models it stores with a plugin -#}
+        {%- set is_typed_csv = format == 'csv'
+          and upstream.config.get('plugin') is none
+          and upstream.config.get('glue_register') is not true -%}
+        {%- if plan.options.get('partition_by') or is_typed_csv -%}
           {%- set existing_columns = [] -%}
           {%- set existing_rel = adapter.get_relation(
             database=upstream_rel.database,
@@ -40,8 +45,15 @@
             upstream.get('columns', {}),
             existing_columns,
           ) -%}
+          {%- if is_typed_csv -%}
+            {%- set csv_types = plan.upstream_csv_types(
+              upstream.get('columns', {}),
+              existing_columns,
+              external_written_columns(plan.read_sql(partition_types=partition_types)),
+            ) -%}
+          {%- endif -%}
         {%- endif -%}
-        {%- set read_function = plan.read_sql(partition_types=partition_types) -%}
+        {%- set read_function = plan.read_sql(partition_types=partition_types, csv_types=csv_types) -%}
         {#- A model that returned no rows left a sentinel row of NULLs in these
             outputs, and its own view hides it. Here only the files can say so:
             they hold one row, and every column of it is NULL. A model whose only

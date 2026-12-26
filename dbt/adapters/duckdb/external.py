@@ -16,6 +16,7 @@ from dbt.adapters.base.column import Column as BaseColumn
 from dbt.adapters.duckdb.utils import escape_sql_string
 from dbt.adapters.duckdb.utils import is_false_option
 from dbt.adapters.duckdb.utils import normalize_options
+from dbt.adapters.duckdb.utils import parse_type
 from dbt.adapters.duckdb.utils import unquote_sql_string
 
 if TYPE_CHECKING:
@@ -44,6 +45,22 @@ _CSV_READ_OPTION_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("quote", ("quote",)),
     ("escape", ("escape",)),
 )
+
+# read_csv options that already decide the names or the types of the columns
+_CSV_COLUMN_READ_OPTIONS = frozenset(
+    {
+        "all_varchar",
+        "column_names",
+        "column_types",
+        "columns",
+        "dtypes",
+        "names",
+        "normalize_names",
+        "types",
+    }
+)
+# Types whose CSV text read_csv leaves as it is
+_CSV_UNTYPED = frozenset({"array", "geometry", "list", "map", "struct", "union", "variant"})
 
 
 def _partition_columns(options: Mapping[str, Any]) -> set[str]:
@@ -139,6 +156,42 @@ def _hive_types(
     return dict(partition_types)
 
 
+def _known_types(
+    yaml_columns: Optional[Mapping[str, Any]], existing_columns: Sequence[Any]
+) -> Dict[str, str]:
+    """The column types known for an unselected upstream external model: the YAML
+    ``data_type`` of a column, or else its type in the existing upstream view.
+    """
+    by_lower: Dict[str, tuple[str, str]] = {}
+    for col in existing_columns or ():
+        if isinstance(col, tuple) and len(col) == 2:
+            col_name, col_dtype = col
+        else:
+            col_name = getattr(col, "column", None)
+            col_dtype = getattr(col, "dtype", None)
+        if isinstance(col_name, str) and isinstance(col_dtype, str) and col_dtype.strip():
+            by_lower[col_name.lower()] = (col_name, col_dtype.strip())
+    for key, col in (yaml_columns or {}).items():
+        if isinstance(col, Mapping):
+            col_name = col.get("name") or key
+            col_dtype = col.get("data_type")
+        else:
+            col_name = getattr(col, "name", key)
+            col_dtype = getattr(col, "data_type", None)
+        if isinstance(col_name, str) and isinstance(col_dtype, str) and col_dtype.strip():
+            by_lower[col_name.lower()] = (col_name, col_dtype.strip())
+    return dict(by_lower.values())
+
+
+def _types_literal(types: Mapping[str, str]) -> str:
+    """Render column types as the struct that `types` and `hive_types` take."""
+    entries = ", ".join(
+        f"'{escape_sql_string(name)}': '{escape_sql_string(dtype)}'"
+        for name, dtype in types.items()
+    )
+    return f"{{{entries}}}"
+
+
 @dataclass(frozen=True)
 class ExternalModelPlan:
     """Resolved write and read plan for an external materialization."""
@@ -162,6 +215,25 @@ class ExternalModelPlan:
         """The partition columns of this external model and the types the model gave them."""
         partition_cols = _partition_columns(self.options)
         return {c.column: c.dtype for c in columns if c.column.lower() in partition_cols}
+
+    def csv_types(self, columns: Sequence[Any], file_columns: Sequence[Any]) -> Dict[str, str]:
+        """The types to read the columns of a CSV external model back with.
+
+        A CSV file has no types, and the ones read_csv guesses can change the values:
+        the text '1e5' becomes 100000.0, and a DECIMAL becomes a DOUBLE. `columns` are
+        the model's, and `file_columns` the ones read_csv finds. Only the columns in both
+        are typed, as an older file in the directory can lack some, and read_csv rejects
+        the type of a column it does not find. Partition columns get theirs as hive_types.
+        """
+        if self.format != "csv" or _CSV_COLUMN_READ_OPTIONS.intersection(self.read_options):
+            return {}
+        found = {c.column.lower() for c in file_columns} - _partition_columns(self.options)
+        types = {}
+        for column in columns:
+            parsed = parse_type(column.dtype) if column.column.lower() in found else None
+            if parsed is not None and parsed.id not in _CSV_UNTYPED:
+                types[column.column] = column.dtype
+        return types
 
     def view_columns_sql(self, relation: Any) -> str:
         """Render the `duckdb_columns()` query for an existing view relation.
@@ -194,35 +266,21 @@ class ExternalModelPlan:
         partition_cols = _partition_columns(self.options)
         if not partition_cols:
             return {}
-        by_lower: Dict[str, tuple[str, str]] = {}
-        for col in existing_columns or ():
-            if isinstance(col, tuple) and len(col) == 2:
-                col_name, col_dtype = col
-            else:
-                col_name = getattr(col, "column", None)
-                col_dtype = getattr(col, "dtype", None)
-            if (
-                isinstance(col_name, str)
-                and col_name.lower() in partition_cols
-                and isinstance(col_dtype, str)
-                and col_dtype.strip()
-            ):
-                by_lower[col_name.lower()] = (col_name, col_dtype.strip())
-        for key, col in (yaml_columns or {}).items():
-            if isinstance(col, Mapping):
-                col_name = col.get("name") or key
-                col_dtype = col.get("data_type")
-            else:
-                col_name = getattr(col, "name", key)
-                col_dtype = getattr(col, "data_type", None)
-            if (
-                isinstance(col_name, str)
-                and col_name.lower() in partition_cols
-                and isinstance(col_dtype, str)
-                and col_dtype.strip()
-            ):
-                by_lower[col_name.lower()] = (col_name, col_dtype.strip())
-        return {name: dtype for name, dtype in by_lower.values()}
+        types = _known_types(yaml_columns, existing_columns)
+        return {name: dtype for name, dtype in types.items() if name.lower() in partition_cols}
+
+    def upstream_csv_types(
+        self,
+        yaml_columns: Optional[Mapping[str, Any]],
+        existing_columns: Sequence[Any],
+        file_columns: Sequence[Any],
+    ) -> Dict[str, str]:
+        """Resolve `csv_types` for an unselected upstream external model, whose types come
+        from the same places as its partition column types.
+        """
+        types = _known_types(yaml_columns, existing_columns)
+        columns = [BaseColumn(column=name, dtype=dtype) for name, dtype in types.items()]
+        return self.csv_types(columns, file_columns)
 
     def read_sql(
         self,
@@ -230,6 +288,7 @@ class ExternalModelPlan:
         location: Optional[str] = None,
         include_hive_types: bool = True,
         partition_types: Optional[Mapping[str, str]] = None,
+        csv_types: Optional[Mapping[str, str]] = None,
     ) -> str:
         """Render the `read_csv`/`read_json`/`read_parquet` SQL expression for this model."""
         target_location = location if location is not None else self.read_location
@@ -268,12 +327,11 @@ class ExternalModelPlan:
             quoted_names = ", ".join(f"'{escape_sql_string(name)}'" for name in read_names)
             parts.append(f"names=[{quoted_names}]")
 
+        if csv_types:
+            parts.append(f"types={_types_literal(csv_types)}")
+
         if hive_types:
-            entries = ", ".join(
-                f"'{escape_sql_string(name)}': '{escape_sql_string(dtype)}'"
-                for name, dtype in hive_types.items()
-            )
-            parts.append(f"hive_types={{{entries}}}")
+            parts.append(f"hive_types={_types_literal(hive_types)}")
 
         return f"read_{self.format}({', '.join(parts)})"
 

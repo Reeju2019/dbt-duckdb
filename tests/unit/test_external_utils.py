@@ -445,6 +445,46 @@ class TestExternalPlan(unittest.TestCase):
             "names=['id'], hive_types={'ds': 'DATE'})",
         )
 
+    def test_csv_types(self):
+        cols = [
+            DuckDBColumn(column="it's", dtype="VARCHAR"),
+            DuckDBColumn(column="Price", dtype="DECIMAL(10,2)"),
+            DuckDBColumn(column="size", dtype="ENUM('S', 'M')"),
+            DuckDBColumn(column="tags", dtype="VARCHAR[]"),
+            DuckDBColumn(column="added", dtype="DATE"),
+            DuckDBColumn(column="ds", dtype="DATE"),
+        ]
+        # an older file does not have the "added" column yet
+        found = [
+            DuckDBColumn(column=name, dtype="VARCHAR")
+            for name in ("it's", "price", "size", "tags", "ds")
+        ]
+        options = {"format": "csv", "partition_by": "ds"}
+        plan = build_external_plan("/tmp/out", options)
+        types = plan.csv_types(cols, found)
+        self.assertEqual(
+            types, {"it's": "VARCHAR", "Price": "DECIMAL(10,2)", "size": "ENUM('S', 'M')"}
+        )
+        self.assertEqual(
+            plan.read_sql(cols, csv_types=types),
+            "read_csv('/tmp/out/*/*.csv', auto_detect=True, "
+            "types={'it''s': 'VARCHAR', 'Price': 'DECIMAL(10,2)', "
+            "'size': 'ENUM(''S'', ''M'')'}, hive_types={'ds': 'DATE'})",
+        )
+
+        # read options that name or type the columns are left alone
+        for key, value in (
+            ("types", {"size": "VARCHAR"}),
+            ("ALL_VARCHAR", True),
+            ("names", ["a"]),
+        ):
+            plan = build_external_plan("/tmp/out", options, csv_read_options={key: value})
+            self.assertEqual(plan.csv_types(cols, found), {}, key)
+
+        # Parquet files have their own types
+        plan = build_external_plan("/tmp/out", {"format": "parquet"})
+        self.assertEqual(plan.csv_types(cols, found), {})
+
     def test_read_sql_unquotes_quoted_compression_option(self):
         plan = build_external_plan(
             "/tmp/out",

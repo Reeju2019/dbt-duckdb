@@ -137,6 +137,30 @@ class TestGlueColumnsAfterSchemaChange:
         ]
 
 
+class TestGlueCsvColumnTypes:
+    """A CSV model is registered with the types DuckDB detects: Glue has no HUGEINT, for example."""
+
+    @pytest.fixture(scope="class")
+    def models(self, tmp_path_factory):
+        location = (tmp_path_factory.mktemp("glue_csv") / "totals.csv").as_posix()
+        return {
+            "totals.sql": f"""
+                {{{{ config(materialized='external', location='{location}', glue_register=true) }}}}
+                select sum(x) as total from (values (1), (2)) t(x)
+            """
+        }
+
+    def test_huge_integers_are_registered(self, project, mocker):
+        client = mocker.Mock()
+        client.get_table.return_value = None
+        mocker.patch.object(glue, "_get_glue_client", return_value=client)
+
+        run_dbt()
+
+        table = client.create_table.call_args.kwargs["TableInput"]
+        assert table["StorageDescriptor"]["Columns"] == [{"Name": "total", "Type": "bigint"}]
+
+
 class TestStoreRelationOverrideWithoutColumnList:
     """Only a partitioned Parquet model passes column_list to the store_relation macro."""
 

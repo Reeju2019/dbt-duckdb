@@ -613,6 +613,12 @@ with an extension that matches the `format` argument (`parquet`, `csv`, or `json
 relative to the current working directory, but you can change the default directory (or S3 bucket/prefix) by specifying the
 `external_root` setting in your DuckDB profile.
 
+A CSV file does not store column types, so the view on top of a `csv` model reads each column back with the type it has in
+the model. Nested columns are read back as text, and a model with a `plugin` or `glue_register` keeps the types that DuckDB
+detects from the file. To choose the types yourself, set `types` (or `all_varchar`) in the `csv_read_options` config.
+`register_upstream_external_models()` takes the types from the `data_type` of the model's columns in YAML, or else from the
+model's existing view.
+
 Unfortunately incremental materialization strategies are not yet supported for `external` models.
 
 ##### Registering a partition in AWS Glue

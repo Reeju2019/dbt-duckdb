@@ -82,10 +82,18 @@
     {{ write_to_file(temp_relation, location, plan.write_options) }}
   {% endif %}
 
+  {#- A CSV file has no types, so give the view the ones the model has. A plugin gets its
+      columns from the view, and Glue does not take every type, so its models are left alone. -#}
+  {%- set csv_types = none -%}
+  {% if format == 'csv' and not stores_relation %}
+    {%- set file_columns = external_written_columns(plan.read_sql(temp_columns)) -%}
+    {%- set csv_types = plan.csv_types(temp_columns, file_columns) -%}
+  {% endif %}
+
 -- create a view on top of the location
   {% call statement('main', language='sql') -%}
     create or replace view {{ intermediate_relation }} as (
-      select * from {{ plan.read_sql(temp_columns) }}
+      select * from {{ plan.read_sql(temp_columns, csv_types=csv_types) }}
       -- drop the sentinel row written for an empty relation
       {% if wrote_sentinel %}
         {{ external_sentinel_filter(temp_columns | map(attribute='column') | list) }}
